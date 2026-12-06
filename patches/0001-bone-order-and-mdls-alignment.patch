@@ -1,0 +1,148 @@
+diff --git a/src/WPMdlParser.cpp b/src/WPMdlParser.cpp
+index 122c033..f7be86b 100644
+--- a/src/WPMdlParser.cpp
++++ b/src/WPMdlParser.cpp
+@@ -23,6 +23,28 @@ WPPuppet::PlayMode ToPlayMode(std::string_view m) {
+     assert(m == "loop");
+     return WPPuppet::PlayMode::Loop;
+ }
++
++// Reads a section version (e.g. "MDLS0004"), scanning forward if the section
++// header is not at the current position. Some puppet mdl files store extra
++// per-vertex data and an index-range table between sections.
++int32_t ScanVersion(fs::IBinaryStream& f, std::string_view prefix, char section) {
++    const idx   start = f.Tell();
++    const isize size  = f.Size();
++    for (idx pos = start; pos + 9 <= size; pos++) {
++        f.SeekSet(pos);
++        char buf[9] { '\0' };
++        if (f.Read(buf, 9) != 9) break;
++        if (! sstart_with(buf, prefix) || buf[3] != section || buf[8] != '\0') continue;
++        int       slot = 0;
++        auto [ptr, ec] = std::from_chars(buf + 4, buf + 8, slot);
++        if (ec == std::errc() && ptr == buf + 8) {
++            f.SeekSet(pos + 9);
++            return slot;
++        }
++    }
++    f.SeekSet(start);
++    return 0;
++}
+ } // namespace
+ 
+ // bytes * size
+@@ -107,10 +129,9 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+         for (auto& v : id) v = f.ReadUint16();
+     }
+ 
+-    mdl.mdls = ReadMDLVesion(f);
++    mdl.mdls = ScanVersion(f, "MDL", 'S');
+ 
+     size_t bones_file_end = f.ReadUint32();
+-    (void)bones_file_end;
+ 
+     uint16_t bones_num = f.ReadUint16();
+     // 1 byte
+@@ -127,8 +148,10 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+         f.ReadInt32(); // unk
+ 
+         bone.parent = f.ReadUint32();
+-        assert(bone.parent < i || bone.noParent());
+-        if (bone.parent >= i && ! bone.noParent()) {
++        // Bones are not required to be stored parent-first: some models list a
++        // child before its parent. Only reject references outside the skeleton;
++        // WPPuppet resolves the actual update order topologically.
++        if (! bone.noParent() && (bone.parent >= bones_num || bone.parent == i)) {
+             LOG_ERROR("mdl wrong bone parent index %d", bone.parent);
+             return false;
+         }
+@@ -182,6 +205,12 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+         }
+     }
+ 
++    // The MDLS header stores the offset of the MDLA section. Some files have
++    // extra bone-related data after the bone block, so jump there when sane.
++    if (bones_file_end > (size_t)f.Tell() && (isize)bones_file_end < f.Size()) {
++        f.SeekSet((idx)bones_file_end);
++    }
++
+     // sometimes there can be one or more zero bytes and/or MDAT sections containing
+     // attachments before the MDLA section, so we need to skip them
+     std::string mdType = "";
+diff --git a/src/WPPuppet.cpp b/src/WPPuppet.cpp
+index 14724d4..f1d0bc0 100644
+--- a/src/WPPuppet.cpp
++++ b/src/WPPuppet.cpp
+@@ -12,8 +12,43 @@ static Quaterniond ToQuaternion(Vector3f euler) {
+ };
+ 
+ void WPPuppet::prepared() {
++    // Bones are not guaranteed to be stored parent-first; build an update order
++    // where every parent is resolved before its children. Indices are kept
++    // unchanged because animation frames are indexed by bone index.
++    {
++        const uint32_t n = (uint32_t)bones.size();
++        m_update_order.clear();
++        m_update_order.reserve(n);
++        std::vector<std::vector<uint32_t>> children(n);
++        for (uint32_t i = 0; i < n; i++) {
++            auto& b = bones[i];
++            if (b.noParent()) continue;
++            if (b.parent >= n || b.parent == i) {
++                b.parent = 0xFFFFFFFFu;
++                continue;
++            }
++            children[b.parent].push_back(i);
++        }
++        std::vector<uint32_t> stack;
++        for (uint32_t i = 0; i < n; i++)
++            if (bones[i].noParent()) stack.push_back(i);
++        while (! stack.empty()) {
++            uint32_t i = stack.back();
++            stack.pop_back();
++            m_update_order.push_back(i);
++            for (uint32_t c : children[i]) stack.push_back(c);
++        }
++        // Malformed cyclic skeletons: keep the remaining bones in file order.
++        if (m_update_order.size() != n) {
++            std::vector<bool> seen(n, false);
++            for (uint32_t i : m_update_order) seen[i] = true;
++            for (uint32_t i = 0; i < n; i++)
++                if (! seen[i]) m_update_order.push_back(i);
++        }
++    }
++
+     std::vector<Affine3f> combined_tran(bones.size());
+-    for (uint i = 0; i < bones.size(); i++) {
++    for (uint32_t i : m_update_order) {
+         auto& b = bones[i];
+         combined_tran[i] =
+             (b.noParent() ? Affine3f::Identity() : combined_tran[b.parent]) * b.transform;
+@@ -47,12 +82,11 @@ std::span<const Eigen::Affine3f> WPPuppet::genFrame(WPPuppetLayer& puppet_layer,
+ 
+     puppet_layer.updateInterpolation(time);
+ 
+-    for (uint i = 0; i < m_final_affines.size(); i++) {
++    for (uint32_t i : m_update_order) {
+         const auto& bone   = bones[i];
+         auto&       affine = m_final_affines[i];
+ 
+         affine = Affine3f::Identity();
+-        assert(bone.parent < i || bone.noParent());
+         const Affine3f parent =
+             bone.noParent() ? Affine3f::Identity() : m_final_affines[bone.parent];
+ 
+diff --git a/src/WPPuppet.hpp b/src/WPPuppet.hpp
+index 7db158f..db5a9b0 100644
+--- a/src/WPPuppet.hpp
++++ b/src/WPPuppet.hpp
+@@ -73,6 +73,9 @@ public:
+     void                             prepared();
+ 
+ private:
++    // Bone indices ordered so that every parent is processed before its children.
++    // Bones are not guaranteed to be stored in that order by the mdl file.
++    std::vector<uint32_t>       m_update_order;
+     std::vector<Eigen::Affine3f> m_final_affines;
+ };
+ 
